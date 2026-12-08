@@ -1,5 +1,7 @@
 # agent-sandbox-lab
 
+**English** | [简体中文](README.zh-CN.md)
+
 A self-built **AI agent sandbox** on a laptop: every piece of LLM-generated code runs in a
 throw-away, isolated pod that it cannot escape from, cannot phone home from, and cannot
 use to reach the cluster.
