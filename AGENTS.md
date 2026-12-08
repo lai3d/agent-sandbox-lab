@@ -1,0 +1,54 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository.
+
+## What this is
+
+A laptop lab for an AI agent sandbox: untrusted (LLM-generated) Python runs in a throw-away gVisor pod claimed from a warm pool. Stack: kind (cluster `sbx`, context `kind-sbx`) + gVisor `runsc` + kubernetes-sigs/agent-sandbox (core + extensions). There is no build, lint, or unit-test step; "testing" means running code through the live cluster.
+
+README.md is the lab report (defence layers, results, findings, known gaps). Only record results there that were actually run and observed; mark anything not investigated as such.
+
+## Commands
+
+Bring-up is ordered; each step depends on the previous one:
+
+```bash
+./scripts/00-cluster.sh        # kind cluster "sbx", switches kubectl context to kind-sbx
+./scripts/01-gvisor.sh         # copies runsc into the node, patches containerd, RuntimeClass "gvisor", runc-vs-gvisor smoke test
+./scripts/02-agent-sandbox.sh  # agent-sandbox CRDs + controller (namespace agent-sandbox-system)
+kubectl apply -f manifests/    # namespace "agents", SandboxTemplate py-sandbox, SandboxWarmPool py-pool
+./scripts/99-teardown.sh       # deletes the whole cluster
+```
+
+Run code in a sandbox (claim -> exec -> delete, timings on stderr, exit code is the code's own):
+
+```bash
+./scripts/run.sh 'print(1+1)'
+./scripts/run.sh < attacks/escape.py     # the attack suite
+TIMEOUT=5 ./scripts/run.sh 'while True: pass'
+```
+
+Version pins are env-overridable: `GVISOR_VERSION` (01-gvisor.sh, default `20261012.0`), `VERSION` (02-agent-sandbox.sh, default `v1.0.13`), `TIMEOUT` seconds per exec (run.sh, default 30).
+
+Useful inspection:
+
+```bash
+kubectl -n agents get sandboxwarmpool,sandboxclaim,sandbox,pods,networkpolicy
+kubectl -n agent-sandbox-system logs deploy/agent-sandbox-controller   # check the deployment name with `get deploy` first
+```
+
+## How the pieces fit
+
+- `manifests/10-template.yaml` is the single place the security posture is defined. The `SandboxTemplate` holds both the pod spec (gVisor runtime class, uid 1000, no SA token, read-only rootfs, dropped caps, resource limits, `emptyDir` at `/workspace` and `/tmp`) and a `networkPolicy` block. The agent-sandbox controller turns that block into a real NetworkPolicy per sandbox; there is no standalone NetworkPolicy manifest to edit.
+- `manifests/20-warmpool.yaml` keeps 3 pre-booted pods from that template (`updateStrategy: Recreate`, so a template change replaces the pool).
+- `scripts/run.sh` models one agent tool call: it creates a `SandboxClaim` with `warmPoolRef: py-pool` and `shutdownPolicy: Delete`, waits for Ready, reads the pod name from `.status.sandbox.name`, pipes the code to `python3 -u -` over `kubectl exec` under `timeout`, then deletes the claim without waiting. The names `agents`, `py-sandbox`, and `py-pool` are hard-coded across the manifests and this script; rename them together.
+- `attacks/escape.py` is the acceptance test for the template. Each check prints `OPEN` if the action succeeded and `BLOCKED` on any exception. Two checks are expected to be `OPEN` by design (DNS lookup, write to `/workspace`), and "see host kernel" is `OPEN` but should show a `*-gvisor` release.
+
+## Things that will mislead you
+
+- **`BLOCKED` means "raised an exception", not "the control worked".** The "other sandbox pod" check reads `PEER_IP` from the environment, and `run.sh` does not pass environment variables into the pod. Run as shown above, that check reports `BLOCKED` because of a `KeyError`, which says nothing about the NetworkPolicy. To test it for real, get another sandbox pod's IP and inject it (for example, prepend `import os; os.environ["PEER_IP"]="<ip>"` to the script). Read the exception text on every `BLOCKED` line before counting it.
+- **Memory limits are not enforced for gVisor pods on this node.** The 1 GiB allocation succeeds under a 256Mi limit because the pod cgroup has `memory.swap.max=max` and the Docker Desktop VM has swap (README finding 1). Do not treat this check passing or failing as a regression without checking swap on the node.
+- **Allocation tests must touch pages.** `bytearray(n)` never commits memory, so it cannot test a limit; `escape.py` allocates real bytes for this reason.
+- **Keep the cluster single-node.** Multi-node kind on Docker Desktop dropped cross-node pod traffic and broke CoreDNS for pods on workers, which looks like the egress policy blocking DNS. The header comment in `scripts/00-cluster.sh` still says "1 control plane + 2 workers"; `kind.yaml` (one node) is the truth. When network behaviour looks wrong, first check a plain runc pod in `default`.
+- **`01-gvisor.sh` detects the architecture from the node container, not the host**, and verifies the download with `shasum` (macOS-friendly). It appends the `runsc` runtime to the node's containerd config and restarts containerd, so it must be re-run after the cluster is recreated.
+- Egress is DNS-only, so sandboxed code cannot `pip install` or fetch anything. Anything a sandbox needs has to be in the image (`python:3.13-slim`).
