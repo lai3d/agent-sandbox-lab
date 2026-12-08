@@ -6,6 +6,7 @@ use to reach the cluster.
 
 Stack: **kind** (single node) + **gVisor** (`runsc`) + **kubernetes-sigs/agent-sandbox v1.0.13**
 (`SandboxTemplate` / `SandboxWarmPool` / `SandboxClaim`).
+Part 2 and 3 repeat the exercise with **Firecracker** microVMs and a **self-hosted E2B**.
 
 ```bash
 ./scripts/00-cluster.sh        # kind cluster "sbx"
@@ -66,9 +67,117 @@ On a real cluster the cold path also includes image pull and possibly node scale
 3. **Test the test.** The first memory check used `bytearray(n)`, whose zero pages are
    never touched, so it "passed" without using memory. Fixed to allocate real bytes.
 
+## Part 2: Firecracker microVMs (`firecracker/`)
+
+Same question, different isolation boundary: a KVM microVM with its own guest kernel instead
+of a user-space kernel. Docker Desktop has no `/dev/kvm`, so this runs in a Lima VM with
+nested virtualization (Apple M5 Max, macOS 27.2.1, Lima 2.3.0, `vmType: vz`). Everything
+below is nested (macOS -> Lima VM -> microVM), so absolute timings are pessimistic.
+
+```bash
+limactl start --name fc firecracker/lima.yaml   # Ubuntu 24.04 arm64, /dev/kvm present
+limactl shell fc                                # then, inside the VM, from firecracker/:
+./00-setup.sh      # Firecracker v1.18.0 + CI guest kernel 6.18.62 + Ubuntu 24.04 rootfs
+./01-boot.sh       # cold boot via the API socket (MEM=256 VCPU=2), timed
+./02-memory.sh     # 1 GiB allocation in a 256 MiB VM, host-side RSS sampled
+./03-snapshot.sh   # 5 cold boots vs 5 restores from one snapshot
+./04-egress.sh     # tap + iptables, probe run in three filtering stages
+```
+
+### Results
+
+| What | Measured |
+|---|---|
+| Own kernel | guest `6.18.62+`, Lima VM `6.8.0-147-generic` |
+| Cold boot, `InstanceStart` -> guest sshd accepting | 10.3-11.3 s over 12 boots (guest reports 2.0 s kernel + 7.9 s userspace; 5.1 s of that is systemd waiting for `dev-vda.device`) |
+| VMM process start + API configuration | 24-27 ms |
+| Pause + full snapshot of a 256 MiB VM | 181 ms and 301 ms (two runs); 256 MiB memory file + 11 KiB state file |
+| Restore: new VMM + `snapshot/load` -> guest sshd accepting | 70-107 ms over 5 restores; a file in `/dev/shm` and a running process survived |
+| 1 GiB allocation, 256 MiB VM | guest OOM-killer kills python at 192 MiB (exit 137); VMM RSS peaks at 256 MiB |
+
+Egress probe (`firecracker/probe.py`), run from inside the guest. The metadata service and
+the host daemon are fakes started by `04-egress.sh` on the Lima VM, so there is something
+real to block:
+
+| Check | A: NAT only | B: FORWARD default-deny, DNS to 1.1.1.1 | C: B + INPUT default-deny |
+|---|---|---|---|
+| internet by IP / by name | OPEN | BLOCKED | BLOCKED |
+| DNS lookup | OPEN | OPEN (allowed) | OPEN (allowed) |
+| metadata 169.254.169.254 | OPEN | **OPEN** | BLOCKED |
+| host daemon on tap gateway :4646 | OPEN | **OPEN** | BLOCKED |
+
+### Findings
+
+4. **The microVM enforced its memory limit where the gVisor pod did not.** Same allocation
+   as finding 1. The guest has 256 MiB of guest-physical memory and its own kernel OOM-kills
+   the process; the Firecracker process stayed at 256 MiB RSS. Repeated with 1 GiB of swap
+   added to the Lima VM: same result, 0 MiB swap used. The limit here is the VM size, not a
+   host cgroup, so it does not depend on how the node's swap is configured.
+5. **Restore is about 100x faster than cold boot here (about 0.1 s vs about 11 s)**, which
+   is the mechanism behind "sandbox starts in milliseconds". Two caveats seen or implied:
+   the restored guest's wall clock was 3.35 s behind the host (it resumes at snapshot time),
+   and the memory file is mapped, not read, so the figure excludes paging memory in later
+   and had a warm page cache.
+6. **Default-deny on FORWARD does not protect the host itself.** Traffic from the guest to
+   an address the host owns (the tap gateway, or 169.254.169.254 when the host serves it)
+   goes through INPUT. With only FORWARD rules the guest still read the fake credentials
+   and reached the fake daemon on the Nomad API port. Sandbox hosts need both chains.
+7. **A race made a check print BLOCKED for the wrong reason, again.** The first stage-A run
+   showed metadata as BLOCKED with "connection refused" because the fake servers had not
+   started. The probe prints the exception so this is visible; the script now waits.
+
+## Part 3: self-hosted E2B on arm64 (`firecracker/e2b/`)
+
+E2B (`e2b-dev/infra`, commit `983fd58`, release v0.31.0) ships a single-host Docker Compose
+package (`embed/compose`) that supports arm64 with a guest kernel of 6.10 or newer. Run in
+a second Lima VM (Ubuntu 26.04, kernel 7.0.0-38, 6 vCPU, 12 GiB, no host mounts because the
+stack runs privileged containers that mount `/`). Docker 29.1.3 and Compose 2.40.3 from
+Ubuntu's packages. `up.sh` records the steps; they were run by hand, the script itself has
+not been run end to end.
+
+| What | Measured |
+|---|---|
+| `docker compose up -d --wait`, first run, to base template ready | 86 s |
+| `Sandbox.create("base")` x5 (Python SDK 2.46.0) | 160, 83, 78, 88, 99 ms |
+| Sandbox | arm64, guest kernel `6.1.177+`, 2 vCPU, 487 MiB, Firecracker `v1.17-0.4.1` (E2B's build) |
+| 1 GiB allocation | killed at 384 MiB (exit 137), guest dmesg: "Memory cgroup out of memory" |
+| `pause()` / resume via `Sandbox.connect()` | 48 ms / 199 ms; a file in `/tmp` and a running process survived |
+| Default egress | internet OPEN (HTTP 200); host API :3000 and orchestrator :5008 via the gateway timed out |
+| `allow_internet_access=False` | HTTP by IP, HTTP by name and DNS all failed |
+| 169.254.169.254 | answered by Firecracker's own MMDS ("No MMDS token provided", HTTP 401), in both modes |
+
+Seen on the host while one sandbox ran:
+
+- One `firecracker --api-sock ...` process per sandbox, and nine long-running services
+  (api, orchestrator, client-proxy, dashboard, postgres, redis, clickhouse, vector, ready).
+- 37 pre-created network namespaces. Each holds a veth and a tap; every guest has the same
+  address (169.254.0.21/30) and the namespace NATs it to a per-slot 10.11.0.x address.
+- A per-namespace nftables table `slot-firewall` whose always-deny set covers 10.0.0.0/8,
+  100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 and
+  168.63.129.16.
+- A pool of 2048 2 MiB hugepages for guest memory (93 in use), and 64 NBD devices, one
+  attached as a 12.2 GiB disk.
+
+### Findings
+
+8. **In this version of E2B, Nomad does not place sandboxes.** No Nomad or Consul runs in
+   the compose stack. `docs/ARCHITECTURE.md` says the API picks an orchestrator node per
+   sandbox itself (best-of-K: sample K ready nodes, score by CPU and hugepage load) and
+   calls it over gRPC; Nomad appears only as one of several node-discovery backends, which
+   the doc calls legacy. This is from reading the repo at that commit, not from running a
+   multi-node cluster, and says nothing about how any particular company deploys it.
+9. **E2B's default is open internet with private ranges denied**, the opposite default to
+   this lab's DNS-only template. Lock-down is per sandbox (`allow_internet_access=False`).
+
 ## What this lab does *not* cover (production gaps)
 
-- Firecracker / Kata (needs KVM / bare-metal or `.metal` instances; not on a Mac).
+- Nomad and Consul: not installed or run. No Firecracker task driver was tried.
+- Multi-node E2B, its Terraform (AWS/GCP/Azure) and Kubernetes packages, template builds
+  from a custom Dockerfile, and concurrency beyond one sandbox at a time.
+- Firecracker `jailer`, seccomp/cgroup confinement of the VMM, diff snapshots, UFFD-backed
+  restore, memory ballooning, and rate limiters. Scripts 01-04 run Firecracker as root.
+- Bare-metal timings. Every number above is under nested virtualization on a laptop.
+- Kata Containers.
 - Egress allow-list by FQDN (needs Cilium/Calico FQDN policies or an egress proxy) —
   here egress is simply DNS-only.
 - Runtime detection (Falco / Tetragon on syscalls) and audit of what agents executed.
