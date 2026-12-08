@@ -52,3 +52,14 @@ kubectl -n agent-sandbox-system logs deploy/agent-sandbox-controller   # check t
 - **Keep the cluster single-node.** Multi-node kind on Docker Desktop dropped cross-node pod traffic and broke CoreDNS for pods on workers, which looks like the egress policy blocking DNS. The header comment in `scripts/00-cluster.sh` still says "1 control plane + 2 workers"; `kind.yaml` (one node) is the truth. When network behaviour looks wrong, first check a plain runc pod in `default`.
 - **`01-gvisor.sh` detects the architecture from the node container, not the host**, and verifies the download with `shasum` (macOS-friendly). It appends the `runsc` runtime to the node's containerd config and restarts containerd, so it must be re-run after the cluster is recreated.
 - Egress is DNS-only, so sandboxed code cannot `pip install` or fetch anything. Anything a sandbox needs has to be in the image (`python:3.13-slim`).
+
+## Firecracker and E2B (`firecracker/`)
+
+Separate from the kind cluster. These need KVM, which Docker Desktop lacks, so they run in Lima VMs with nested virtualization (`limactl list`): `fc` for raw Firecracker, `e2b` for the self-hosted E2B stack. Both are stopped when not in use; `limactl start fc`.
+
+- The numbered scripts run inside the `fc` VM, in order, from the repo mount. `lib.sh` holds the shared tap, API-socket and ssh helpers. Images and snapshots live in `~/fc` inside the VM, not in the repo.
+- Only one microVM runs at a time: socket, tap name and guest IP are fixed in `lib.sh`. `02-memory.sh` and `04-egress.sh` need a VM left running by `01-boot.sh`.
+- Call `fc_kill` before starting a timer. It sleeps 300 ms, which once inflated every boot and restore figure.
+- `04-egress.sh` starts fake metadata and host services and waits for them. Keep that wait; without it stage A reports BLOCKED from "connection refused".
+- The `e2b` VM has no host mounts on purpose: the E2B stack runs privileged containers that mount the VM's `/`. Copy files in with `limactl copy`. Do not install Docker there with a piped install script; use the Ubuntu packages as `e2b/up.sh` does.
+- `firecracker/lima.yaml` mounts `~/develop/agent-sandbox-lab`; change it if the checkout lives elsewhere.

@@ -1,0 +1,12 @@
+# Linux VM with nested virtualization, so /dev/kvm exists for Firecracker.
+# Needs Apple Silicon M3 or newer and macOS 15+ (vz nested virtualization).
+#   limactl start --name fc firecracker/lima.yaml
+base: template://ubuntu-24.04
+vmType: vz
+nestedVirtualization: true
+cpus: 4
+memory: 8GiB
+disk: 30GiB
+mounts:
+  - location: "~/develop/agent-sandbox-lab"   # change to wherever this repo is checked out
+    writable: true
