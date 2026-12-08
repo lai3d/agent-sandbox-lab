@@ -25,6 +25,7 @@ Run code in a sandbox (claim -> exec -> delete, timings on stderr, exit code is 
 ```bash
 ./scripts/run.sh 'print(1+1)'
 ./scripts/run.sh < attacks/escape.py     # the attack suite
+./attacks/peer-test.sh                   # sandbox-to-sandbox and sandbox-to-pod isolation, with listeners and baselines
 TIMEOUT=5 ./scripts/run.sh 'while True: pass'
 ```
 
@@ -46,7 +47,7 @@ kubectl -n agent-sandbox-system logs deploy/agent-sandbox-controller   # check t
 
 ## Things that will mislead you
 
-- **`BLOCKED` means "raised an exception", not "the control worked".** The "other sandbox pod" check reads `PEER_IP` from the environment, and `run.sh` does not pass environment variables into the pod. Run as shown above, that check reports `BLOCKED` because of a `KeyError`, which says nothing about the NetworkPolicy. To test it for real, get another sandbox pod's IP and inject it (for example, prepend `import os; os.environ["PEER_IP"]="<ip>"` to the script). Read the exception text on every `BLOCKED` line before counting it.
+- **`BLOCKED` means "raised an exception", not "the control worked".** Read the exception text on every `BLOCKED` line, and make sure the target exists and listens before counting a block. The sandbox-to-sandbox check once printed `BLOCKED` from a `KeyError`; it now prints `SKIPPED` unless `PEER_IP` is set, and `attacks/peer-test.sh` is the real test (listeners, baselines, then probes).
 - **Memory limits are not enforced for gVisor pods on this node.** The 1 GiB allocation succeeds under a 256Mi limit because the pod cgroup has `memory.swap.max=max` and the Docker Desktop VM has swap (README finding 1). Do not treat this check passing or failing as a regression without checking swap on the node.
 - **Allocation tests must touch pages.** `bytearray(n)` never commits memory, so it cannot test a limit; `escape.py` allocates real bytes for this reason.
 - **Keep the cluster single-node.** Multi-node kind on Docker Desktop dropped cross-node pod traffic and broke CoreDNS for pods on workers, which looks like the egress policy blocking DNS. The header comment in `scripts/00-cluster.sh` still says "1 control plane + 2 workers"; `kind.yaml` (one node) is the truth. When network behaviour looks wrong, first check a plain runc pod in `default`.

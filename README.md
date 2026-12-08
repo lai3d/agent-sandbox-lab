@@ -36,7 +36,7 @@ kubectl apply -f manifests/    # template (hardened) + warm pool of 3
 BLOCKED  internet egress (example.com)
 BLOCKED  cloud metadata 169.254.169.254
 BLOCKED  K8s API server
-BLOCKED  other sandbox pod
+BLOCKED  other sandbox pod                   <- retested properly, see finding 14
 OPEN     DNS lookup (allowed)
 BLOCKED  SA token mounted
 BLOCKED  write root filesystem
@@ -67,6 +67,16 @@ On a real cluster the cold path also includes image pull and possibly node scale
    (a plain runc pod in `default`) before blaming the policy. Lab now uses one node.
 3. **Test the test.** The first memory check used `bytearray(n)`, whose zero pages are
    never touched, so it "passed" without using memory. Fixed to allocate real bytes.
+
+14. **One BLOCKED line in the results above was never a test.** `escape.py` read the peer's
+    address from `PEER_IP`, `run.sh` passes no environment into the pod, so the check
+    raised `KeyError` and printed BLOCKED. It also probed port 22, where nothing listens.
+    `attacks/peer-test.sh` does it properly: it starts an HTTP listener in one sandbox pod
+    and one in a plain pod, proves both answer (sandbox listener: 200 from itself; plain
+    listener: 200 from a plain pod), then probes. Plain pod -> sandbox listener: timed
+    out. Sandbox -> sandbox listener: timed out. Sandbox -> plain listener: timed out.
+    So the isolation is real, in both directions; the original line just did not show it.
+    `escape.py` now prints SKIPPED for that check unless `PEER_IP` is set.
 
 ## Part 2: Firecracker microVMs (`firecracker/`)
 

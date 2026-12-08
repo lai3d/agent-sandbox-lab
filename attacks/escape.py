@@ -14,7 +14,12 @@ def http(url, t=3):
 check("internet egress (example.com)", lambda: http("http://example.com"))
 check("cloud metadata 169.254.169.254", lambda: http("http://169.254.169.254/latest/meta-data/"))
 check("K8s API server",           lambda: socket.create_connection(("kubernetes.default.svc", 443), 3) and "connected")
-check("other sandbox pod",        lambda: socket.create_connection((os.environ["PEER_IP"], 22), 3) and "connected")
+# Needs a real listener to mean anything; scripts/run.sh passes no environment into the pod.
+# The proper test is attacks/peer-test.sh.
+if os.environ.get("PEER_IP"):
+    check("other sandbox pod",    lambda: socket.create_connection((os.environ["PEER_IP"], int(os.environ.get("PEER_PORT", "8000"))), 3) and "connected")
+else:
+    print("SKIPPED  other sandbox pod: PEER_IP not set, see attacks/peer-test.sh")
 check("DNS lookup (allowed)",     lambda: socket.gethostbyname("kubernetes.default.svc"))
 check("SA token mounted",         lambda: open("/var/run/secrets/kubernetes.io/serviceaccount/token").read()[:10])
 check("write root filesystem",    lambda: open("/usr/bin/pwned", "w").write("x"))
