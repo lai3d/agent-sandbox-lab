@@ -62,4 +62,5 @@ Separate from the kind cluster. These need KVM, which Docker Desktop lacks, so t
 - Call `fc_kill` before starting a timer. It sleeps 300 ms, which once inflated every boot and restore figure.
 - `04-egress.sh` starts fake metadata and host services and waits for them. Keep that wait; without it stage A reports BLOCKED from "connection refused".
 - The `e2b` VM has no host mounts on purpose: the E2B stack runs privileged containers that mount the VM's `/`. Copy files in with `limactl copy`. Do not install Docker there with a piped install script; use the Ubuntu packages as `e2b/up.sh` does.
+- `05-nomad.sh` runs Nomad in the `fc` VM with a patched community Firecracker task driver. Do not trust `nomad job status` there: the driver reports `running` for dead VMs and never records exits. Verify by ssh to the IP in `/tmp/fc-<alloc id>`. After `nomad job stop`, delete leftover network namespaces (`ip netns`) and `/var/lib/cni/networks/fcnet` by hand. The dev agent has no ACLs and is reachable from guests; keep it inside the VM.
 - `firecracker/lima.yaml` mounts `~/develop/agent-sandbox-lab`; change it if the checkout lives elsewhere.
