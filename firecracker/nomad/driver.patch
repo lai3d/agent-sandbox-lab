@@ -1,0 +1,16 @@
+diff --git a/driver/firevm.go b/driver/firevm.go
+index da6ca96..78acb32 100644
+--- a/driver/firevm.go
++++ b/driver/firevm.go
+@@ -124,8 +124,9 @@ func (d *Driver) initializeContainer(ctx context.Context, cfg *drivers.TaskConfi
+ 		logger.SetLevel(log.DebugLevel)
+ 	}
+ 
+-	vmmCtx, vmmCancel := context.WithCancel(ctx)
+-	defer vmmCancel()
++	// firecracker-go-sdk v1.0.0 stops the VMM when the context passed to Start is
++	// cancelled, so cancelling on return here killed every VM right after boot.
++	vmmCtx := ctx
+ 
+ 	machineOpts := []firecracker.Opt{
+ 		firecracker.WithLogger(log.NewEntry(logger)),

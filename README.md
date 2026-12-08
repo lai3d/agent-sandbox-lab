@@ -6,7 +6,8 @@ use to reach the cluster.
 
 Stack: **kind** (single node) + **gVisor** (`runsc`) + **kubernetes-sigs/agent-sandbox v1.0.13**
 (`SandboxTemplate` / `SandboxWarmPool` / `SandboxClaim`).
-Part 2 and 3 repeat the exercise with **Firecracker** microVMs and a **self-hosted E2B**.
+Part 2 and 3 repeat the exercise with **Firecracker** microVMs and a **self-hosted E2B**;
+Part 4 puts Firecracker under **Nomad** with a community task driver.
 
 ```bash
 ./scripts/00-cluster.sh        # kind cluster "sbx"
@@ -169,13 +170,60 @@ Seen on the host while one sandbox ran:
 9. **E2B's default is open internet with private ranges denied**, the opposite default to
    this lab's DNS-only template. Lock-down is per sandbox (`allow_internet_access=False`).
 
+## Part 4: Nomad scheduling Firecracker (`firecracker/05-nomad.sh`, `firecracker/nomad/`)
+
+Single-node Nomad 2.1.1 dev agent in the same Lima VM, with the community
+`cneira/firecracker-task-driver` (commit `103b821`, built for arm64 from source) and CNI
+(`ptp` + `firewall` + `tc-redirect-tap`, plugins v1.10.0) for networking. Firecracker
+v1.18.0, same kernel and rootfs as Part 2. `05-nomad.sh` records the steps; they were run
+by hand, the script itself has not been run end to end. No Consul.
+
+| What | Measured |
+|---|---|
+| Driver unpatched | Nomad reports the task `running`; the Firecracker process is gone within 1 s and no VM exists |
+| Driver with `nomad/driver.patch` (3 lines) | VM boots; ssh into the guest shows kernel `6.18.62+` and the CNI-assigned IP |
+| `nomad job run` -> driver reports started | 148 ms (1 VM), 646 ms (3 VMs) |
+| `nomad job run` -> guest sshd accepting | 13.1 s (1 VM), 31.0 s (all of 3 VMs booting at once on 4 vCPU) |
+| VM size | set by the job's `resources` block: `cpu = 200`, `memory = 256` gave 2 vCPU / 236 MiB; the driver's own `Vcpus` / `Mem` options were ignored (`cpu = 500` gave 5 vCPUs) |
+| Kill the VMM with `kill -9` | allocation still `running` 60 s later; not restarted |
+| `nomad job stop` | Firecracker processes gone within 60 s; 3 network namespaces and 3 IPAM leases left behind; allocations stay `running` with desired `stop` |
+| Guest -> internet | OPEN (CNI `ipMasq`) |
+| Guest -> Nomad API on the host gateway (:4646) | OPEN: read agent info and the job list |
+| Guest submits a `raw_exec` job to that API | OPEN: the job ran on the host and wrote `uid=0(root)` and the host's name to `/tmp` (`nomad/escape-via-nomad.py`) |
+| VM -> another VM, port 22 | connection timed out; cause not investigated |
+
+### Findings
+
+10. **The scheduler's view and reality diverged three times.** Unpatched, the driver
+    cancels the context it started the VM with as it returns, and firecracker-go-sdk v1.0.0
+    stops the VMM on that cancellation, so every VM died while Nomad showed `running`.
+    After the patch, a crashed VMM and a stopped job were also still `running`. From the
+    code, the stats loop takes the task's state lock and `continue`s on error without
+    releasing it, so the exit can never be recorded (read, not patched or re-tested).
+    Checking "is it running" has to mean checking the guest, not the scheduler.
+11. **A microVM does not help if the guest can reach the orchestrator.** The dev agent
+    listens on every interface with no ACLs and `raw_exec` enabled, and the guest's default
+    gateway is the host. One HTTP POST from the guest ran a command as root on the host.
+    This is finding 6 with real consequences: the control plane (Nomad here, the
+    orchestrator's port 5008 in E2B) must be unreachable from sandbox networks, and Nomad
+    needs ACLs and mTLS regardless.
+12. **This driver is a starting point, not something to run.** Its README says the last
+    working Firecracker is 0.25.2 (with the patch, 1.18.0 worked here); its `vendor/` is
+    stale; it has no `exec`, no logs, no snapshot support, and leaks network namespaces.
+    Placing a VM took Nomad under a second; everything that makes a sandbox platform
+    (snapshots, templates, per-sandbox firewall, cleanup) would still have to be built,
+    which is what E2B's orchestrator does.
+13. **Nomad saw 0 MHz of CPU in the arm64 VM**, so every job failed placement with
+    `Dimension "cpu" exhausted` until `client { cpu_total_compute = 8000 }` was set.
+
 ## What this lab does *not* cover (production gaps)
 
-- Nomad and Consul: not installed or run. No Firecracker task driver was tried.
+- Nomad beyond one dev-mode node: no ACLs, mTLS, multi-node scheduling, or Consul. The
+  driver's lock bug and namespace leak were found, not fixed. Snapshots under Nomad: none.
 - Multi-node E2B, its Terraform (AWS/GCP/Azure) and Kubernetes packages, template builds
   from a custom Dockerfile, and concurrency beyond one sandbox at a time.
 - Firecracker `jailer`, seccomp/cgroup confinement of the VMM, diff snapshots, UFFD-backed
-  restore, memory ballooning, and rate limiters. Scripts 01-04 run Firecracker as root.
+  restore, memory ballooning, and rate limiters. Scripts 01-05 run Firecracker as root.
 - Bare-metal timings. Every number above is under nested virtualization on a laptop.
 - Kata Containers.
 - Egress allow-list by FQDN (needs Cilium/Calico FQDN policies or an egress proxy) —
