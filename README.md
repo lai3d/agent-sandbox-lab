@@ -219,7 +219,7 @@ by hand, the script itself has not been run end to end. No Consul.
 
 ## Part 5: a snapshot-pool orchestrator (`firecracker/pool/`)
 
-About 350 lines of stdlib Python that do what Parts 2-4 only pointed at: an HTTP API that
+About 427 lines of stdlib Python (`pool.py` + `agent.py`) that do what Parts 2-4 only pointed at: an HTTP API that
 hands out microVM sandboxes restored from one snapshot, runs code in them, and destroys
 them. Same Lima VM (4 vCPU, nested virtualization), Firecracker v1.18.0, 2 vCPU / 256 MiB
 guests.
