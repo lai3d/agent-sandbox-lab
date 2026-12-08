@@ -6,7 +6,7 @@ Guidance for AI coding agents working in this repository.
 
 A laptop lab for an AI agent sandbox: untrusted (LLM-generated) Python runs in a throw-away gVisor pod claimed from a warm pool. Stack: kind (cluster `sbx`, context `kind-sbx`) + gVisor `runsc` + kubernetes-sigs/agent-sandbox (core + extensions). There is no build, lint, or unit-test step; "testing" means running code through the live cluster.
 
-README.md is the lab report (defence layers, results, findings, known gaps). Only record results there that were actually run and observed; mark anything not investigated as such.
+README.md is the lab report (defence layers, results, findings, known gaps). Only record results there that were actually run and observed; mark anything not investigated as such. README.zh-CN.md is its Chinese translation; the two link to each other at the top, and any change to one must be made in the other in the same commit.
 
 ## Commands
 
