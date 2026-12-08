@@ -1,0 +1,50 @@
+# Admin-owned blueprint: what every agent sandbox looks like.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: py-sandbox
+  namespace: agents
+spec:
+  podTemplate:
+    spec:
+      runtimeClassName: gvisor            # layer 1: user-space kernel, not the host kernel
+      automountServiceAccountToken: false # layer 2: no K8s API credentials inside
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: python
+          image: python:3.13-slim
+          command: ["sleep", "infinity"]
+          workingDir: /workspace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:                       # layer 3: anti-mining / fork-bomb
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 256Mi, ephemeral-storage: 512Mi }
+          volumeMounts:
+            - { name: workspace, mountPath: /workspace }
+            - { name: tmp,       mountPath: /tmp }
+      volumes:
+        - name: workspace
+          emptyDir: { sizeLimit: 256Mi }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+  # layer 4: controller creates a per-sandbox NetworkPolicy.
+  # No ingress rules = nobody (incl. other sandboxes) can reach it;
+  # egress = DNS only, so no internet, no API server, no cloud metadata.
+  networkPolicy:
+    ingress: []
+    egress:
+      - ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }

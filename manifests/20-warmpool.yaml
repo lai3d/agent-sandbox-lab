@@ -1,0 +1,10 @@
+# Keep N pre-booted sandboxes so an agent gets one in ~1s instead of a cold start.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: py-pool
+  namespace: agents
+spec:
+  replicas: 3
+  updateStrategy: { type: Recreate }
+  sandboxTemplateRef: { name: py-sandbox }
