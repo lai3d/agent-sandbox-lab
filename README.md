@@ -7,7 +7,8 @@ use to reach the cluster.
 Stack: **kind** (single node) + **gVisor** (`runsc`) + **kubernetes-sigs/agent-sandbox v1.0.13**
 (`SandboxTemplate` / `SandboxWarmPool` / `SandboxClaim`).
 Part 2 and 3 repeat the exercise with **Firecracker** microVMs and a **self-hosted E2B**;
-Part 4 puts Firecracker under **Nomad** with a community task driver.
+Part 4 puts Firecracker under **Nomad** with a community task driver. Part 5 is a small
+self-written **snapshot-pool orchestrator**.
 
 ```bash
 ./scripts/00-cluster.sh        # kind cluster "sbx"
@@ -216,6 +217,105 @@ by hand, the script itself has not been run end to end. No Consul.
 13. **Nomad saw 0 MHz of CPU in the arm64 VM**, so every job failed placement with
     `Dimension "cpu" exhausted` until `client { cpu_total_compute = 8000 }` was set.
 
+## Part 5: a snapshot-pool orchestrator (`firecracker/pool/`)
+
+About 350 lines of stdlib Python that do what Parts 2-4 only pointed at: an HTTP API that
+hands out microVM sandboxes restored from one snapshot, runs code in them, and destroys
+them. Same Lima VM (4 vCPU, nested virtualization), Firecracker v1.18.0, 2 vCPU / 256 MiB
+guests.
+
+```bash
+sudo ./pool.py build                 # boot one VM, start the exec agent in it, snapshot -> template
+sudo ./pool.py serve 4               # pool of 4 prepared slots, restore on demand
+sudo ./pool.py serve 8 --prerestore  # pool of 8 sandboxes already restored and exercised once
+./pool.py run 'print(1+1)'           # create -> exec -> delete
+python3 bench.py 8                   # timings, concurrency, isolation, limits
+```
+
+How it works:
+
+- **Template.** One cold boot (9.2-10.3 s), then pause + full snapshot (259-461 ms).
+- **Slots.** Every clone of a snapshot has the same MAC, guest IP and tap name, so each
+  runs in its own network namespace that NATs it to a per-slot address (the same scheme
+  seen in E2B in Part 3). The disk path inside the snapshot is relative, so each VMM
+  starts in its own directory with its own copy of the disk. Preparing a slot (namespace,
+  veth, tap, NAT rules, 317 MiB disk copy) took 71-109 ms and happens ahead of time.
+- **Exec.** A small agent (`agent.py`) is already running inside the VM when the snapshot
+  is taken. It forks per request and runs the code as uid 1000 in `/workspace`. The first
+  request also sets the guest's wall clock (finding 5).
+- **Firewall.** Default-deny for everything leaving a slot, on FORWARD and INPUT
+  (findings 6 and 11). `allow_internet` adds one rule that accepts public destinations
+  and still drops private ranges and 169.254.0.0/16.
+
+### Results
+
+Sequential, one sandbox at a time, n=10 each, median (min-max):
+
+| | restore on demand | pre-restored pool |
+|---|---|---|
+| create | 84 ms (65-138) | 4 ms (2-6) |
+| first exec | 1278 ms (1198-1337) | 440 ms (274-809) |
+| create -> first result | 1382 ms (1281-1436) | 444 ms (277-817) |
+| second exec | 338 ms (181-493) | 179 ms (142-429) |
+| delete | 24 ms | 46 ms |
+
+Eight execs in a row in one restored sandbox: 1173, 97, 200, 117, 79, 49, 37, 42 ms; the
+VMM's RSS afterwards was 68 MiB of 256. Through sshd instead of the agent a warm exec
+took 428-510 ms. A pool of 8 pre-restored sandboxes was ready 13 s after start and held
+484 MiB of RSS while idle (about 60 MiB each), using no measurable CPU.
+
+Concurrent requests, where it falls apart on this 4-vCPU nested VM:
+
+| | to first result |
+|---|---|
+| restore on demand, 4 at once | 7.7-9.3 s |
+| restore on demand, 8 at once | 18.8-22.2 s |
+| pre-restored, 8 at once, run 1 | 0.8-1.1 s |
+| pre-restored, 8 at once, run 2 | 22.6-24.7 s (run queue 14-18 on 4 vCPUs, 0% idle) |
+| pre-restored, 4 at once while the pool refilled | 3.0-6.0 s |
+
+Isolation and limits, probed from inside sandboxes (`bench.py`, `control.py`):
+
+| Check | default | `allow_internet` |
+|---|---|---|
+| internet 1.1.1.1:80 | BLOCKED (timeout) | OPEN |
+| fake metadata on the host, 169.254.169.254 | BLOCKED (timeout) | BLOCKED (timeout) |
+| host listener on the slot gateway :9000 | BLOCKED (timeout) | BLOCKED (timeout) |
+| another sandbox's agent port | BLOCKED (timeout) | BLOCKED (timeout) |
+
+- Negative control: with the INPUT drop rule removed, the same guest read
+  `FAKE-HOST-SECRET` from both host services; with the rule restored, both timed out again.
+- The orchestrator's own API also showed BLOCKED, but it only listens on loopback, so
+  that line tests nothing.
+- A file written in one sandbox's `/workspace` was not present in the next sandbox.
+- 1 GiB allocation: killed at 192 MiB (`rc -9`). Infinite loop with a 2 s timeout:
+  `rc -14` after 2.5 s. Code runs as uid 1000; writing to `/etc` gave `PermissionError`.
+- Guest dmesg after restore: `random: crng reseeded due to virtual machine fork`, so
+  clones do not share kernel RNG state.
+- After `pool.py cleanup`: 0 Firecracker processes, namespaces, slot directories or rules.
+
+### Findings
+
+15. **"Restores in 84 ms" and "answers in 84 ms" are different claims.** Restore maps the
+    memory file lazily; the first request then pays to page in everything it touches, 1.2 s
+    here, falling to about 40 ms by the sixth request. Time to first result is the number
+    that matters to an agent, and it was 16x the create time.
+16. **Paging in ahead of time moves the cost, it does not remove it.** A pre-restored pool
+    cut time to first result from 1.4 s to 0.44 s and create to 4 ms, for about 60 MiB of
+    idle RSS per pooled sandbox and a pool that takes seconds to refill.
+17. **Concurrency was the weak point, and the cause is not established.** Eight sandboxes
+    touching memory for the first time at once took about 20 s each, worse than running
+    them one after another. A pre-restored pool survived one burst of 8 in about 1 s and
+    took 24 s for the next, while the background refill was restoring replacements. The
+    host was CPU-saturated. Whether this is nested virtualization on a laptop or inherent
+    in file-backed lazy restore was not determined; it needs bare metal to answer. E2B
+    uses hugepages and userfaultfd for guest memory (Part 3), which this does not.
+18. **My refill thread died on its first failure and the pool stayed empty.** One slow
+    warm-up raised a timeout, the background thread exited, and the API kept answering
+    while every benchmark waited forever. A pool needs its refill loop to survive a bad
+    slot and discard it, and the pool depth needs to be watched. Fixed; a comment in
+    `pool.py` records why.
+
 ## What this lab does *not* cover (production gaps)
 
 - Nomad beyond one dev-mode node: no ACLs, mTLS, multi-node scheduling, or Consul. The
@@ -225,6 +325,9 @@ by hand, the script itself has not been run end to end. No Consul.
 - Firecracker `jailer`, seccomp/cgroup confinement of the VMM, diff snapshots, UFFD-backed
   restore, memory ballooning, and rate limiters. Scripts 01-05 run Firecracker as root.
 - Bare-metal timings. Every number above is under nested virtualization on a laptop.
+- In the Part 5 orchestrator: authentication on its API and on the in-guest agent, the
+  jailer, per-sandbox CPU/IO limits, disk copy-on-write (it copies the whole disk),
+  crash recovery of its own state, more than one template, and multi-node placement.
 - Kata Containers.
 - Egress allow-list by FQDN (needs Cilium/Calico FQDN policies or an egress proxy) —
   here egress is simply DNS-only.
